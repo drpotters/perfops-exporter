@@ -1,136 +1,174 @@
 # PerfOps Exporter
 
-PerfOps Exporter fetches CDN analytics raw logs from the [PerfOps API](https://perfops.net/) and pushes them into an **InfluxDB** time-series database. 
+PerfOps Exporter fetches **CDN** and **DNS** analytics raw logs (plus optional hourly CDN competitor aggregates) from the [PerfOps API](https://perfops.net/) and pushes them into an **InfluxDB v2** time-series database.
 
-This exporter extracts critical performance and reliability data, including Time To First Byte (TTFB), cache statuses, and HTTP status codes, enriching them with metadata tags such as provider name, country code, ASN, city, and platform. 
+In a single pod, it can collect:
+- **CDN Raw Logs** (`/analytics/cdn/raw-logs`) → bucket `perfops-cdn`, measurement `perfops_cdn_logs`
+- **DNS Raw Logs** (`/analytics/dns/raw-logs?type=provider`) → bucket `perfops-dns`, measurement `perfops_dns_logs`
+- **CDN Comparison Aggregates** (`/analytics/cdn/data`, optional `COMPARE=on`) → bucket `perfops-cdn-1h`, measurement `perfops_cdn_cmp`
 
 *Note: This script was previously a Prometheus Exporter but has been rewritten to push data directly to InfluxDB to avoid unbounded memory usage by the script.*
 
 ## Features
 
-- Pushes **TTFB (Time To First Byte)** and other latency metrics to InfluxDB as fields (in ms).
-- Pushes **Cache Status** and **HTTP Status** to InfluxDB as tags.
-- Enriches metrics with tags: `provider_name`, `continent`, `country`, `city`, `platform`, `httpVersion`.
-- Configurable via environment variables.
-- Docker-ready with a lightweight multi-stage image.
-- Kubernetes deployment ready.
+- **Dual CDN + DNS raw-log ingestion** in a single container (independently toggleable via `CDN_ENABLED` / `DNS_ENABLED`) with error isolation and interleaved catch-up chunking.
+- **200-logs/page API pagination safeguards**: Enforces the PerfOps API's 200 raw logs/page cap (clamping misconfigured values > 200), honors server-echoed `pagelimit` and `total`, detects duplicate pages, separates HTTP `429` rate-limit retries from hard network retries, and adaptively splits high-density windows down to `MIN_SPLIT_SECONDS`.
+- **CDN metrics**: TTFB, DNS lookup, TCP connect, SSL handshake, transfer, and total latency (ms), plus cache status, HTTP status, failure reason, and network/resolver diagnostics.
+- **DNS metrics**: Response time (ms), exact sub-millisecond `dnsping` RTT (`rtt_min_ms`, `rtt_avg_ms`, `rtt_max_ms`), packet loss %, availability (`uptime`), DNS RCODE (`NOERROR`, `SERVFAIL`, `TIMEOUT`, etc.), authoritative nameserver (`name_server`), protocol, IP version, query type, DNSSEC status, US state name (resolved via `/analytics/dns/state`), and ASN/ISP diagnostics — without storing the large ~450-byte `raw` text blob.
+- **Shared geocoding cache** (`/data/geo_cache.json`) with city overrides and settlement-preferred Nominatim lookups.
+- **Independent atomic checkpoints** (`/data/checkpoint.json` for CDN, `/data/dns_checkpoint.json` for DNS, `/data/compare_checkpoint.json` for CDN compare) and idempotent one-shot `--refetch-start/--refetch-end --target {cdn,dns,both}` support.
 
 ## Prerequisites
 
 - Python 3.9+
 - A valid [PerfOps API Key](https://perfops.net/)
 - An accessible [InfluxDB v2](https://www.influxdata.com/) server or InfluxDB Cloud instance
-- (Optional) Docker for containerized deployment
-- (Optional) Kubernetes cluster for deployment
+  - Bucket `perfops-cdn` (for CDN raw logs)
+  - Bucket `perfops-dns` (for DNS raw logs; ensure `INFLUXDB_TOKEN` has **Write** permission on both buckets)
+- (Optional) Docker / Kubernetes cluster for containerized deployment
 
-## InfluxDB Schema
+## InfluxDB Schemas
 
-Data is written to InfluxDB under the measurement `perfops_cdn_logs`.
+### CDN Raw Logs (`perfops_cdn_logs` in `perfops-cdn`)
 
 | Data Type | Name | Description |
 | :--- | :--- | :--- |
-| **Measurement** | `perfops_cdn_logs` | The base measurement name. |
-| **Tags** | `provider_name`, `continent`, `country`, `city`, `platform`, `httpVersion`, `cache_status`, `status_code`, `failure_reason` | Indexed metadata to group and filter queries. |
-| **Fields** | `ttfb_ms`, `dns_lookup_ms`, `tcp_connect_ms`, `ssl_handshake_ms`, `transfer_ms`, `total_latency_ms` | Float values representing milliseconds. |
+| **Measurement** | `perfops_cdn_logs` | Base CDN raw-log measurement. |
+| **Tags** | `provider_name`, `continent`, `country`, `city`, `platform`, `httpVersion`, `cache_status`, `status_code`, `failure_reason`, and (when `NETWORK_TAGS=on`) `asn`, `isp`, `state`, `resolver_class`, `resolver_remote` | Indexed metadata to group and filter queries. |
+| **Fields** | `ttfb_ms`, `dns_lookup_ms`, `tcp_connect_ms`, `ssl_handshake_ms`, `transfer_ms`, `total_latency_ms`, `lat`, `lon`, and (when `NETWORK_TAGS=on`) `as_name`, `resolver_asn`, `resolver_country`, `resolver_as_name`, `resolver_km`, `resolver_count`, `req_seq` | Numeric latency/geo values and high-cardinality metadata. |
+
+### DNS Raw Logs (`perfops_dns_logs` in `perfops-dns`)
+
+| Data Type | Name | Description |
+| :--- | :--- | :--- |
+| **Measurement** | `perfops_dns_logs` | Base DNS raw-log measurement. |
+| **Tags** | `provider_name`, `continent`, `country`, `city`, `name_server`, `status` (`up`/`down`), `rcode`, `protocol`, `ip_version`, `query_type`, `dnssec`, and (when `NETWORK_TAGS=on`) `state`, `asn`, `isp` | Indexed metadata with bounded cardinality. |
+| **Fields** | `response_time_ms`, `rtt_min_ms`, `rtt_avg_ms`, `rtt_max_ms`, `packet_loss_pct`, `uptime` (`1.0`/`0.0`), `lat`, `lon`, `node_id`, and (when `NETWORK_TAGS=on`) `as_name` | Numeric latency/loss/availability values and high-cardinality metadata (kept as fields, not tags). |
 
 ## Configuration
 
-The exporter requires the following environment variables to authenticate with the PerfOps API and InfluxDB:
+### Core & Shared Environment Variables
 
 | Environment Variable | Description | Required | Default |
 | :--- | :--- | :--- | :--- |
 | `PERFOPS_API_KEY` | Your PerfOps API Key. | **Yes** | - |
-| `INFLUXDB_TOKEN` | Your InfluxDB API Token. | **Yes** | - |
+| `INFLUXDB_TOKEN` | Your InfluxDB API Token (Write access to `INFLUXDB_BUCKET` & `DNS_INFLUXDB_BUCKET`). | **Yes** | - |
 | `INFLUXDB_URL` | The URL of your InfluxDB instance. | No | `http://localhost:8086` |
 | `INFLUXDB_ORG` | Your InfluxDB Organization. | No | `perfops` |
-| `INFLUXDB_BUCKET` | Your InfluxDB Bucket to write into. | No | `perfops-cdn` |
-| `SCRAPE_INTERVAL` | Interval between API fetches in seconds. | No | `120` |
+| `INFLUX_BATCH_SIZE` | Points per InfluxDB write batch. | No | `5000` |
+| `INFLUX_TIMEOUT_MS` | InfluxDB write HTTP timeout in ms. | No | `30000` |
+| `INFLUX_WRITE_RETRIES` | Retries for transient InfluxDB write errors. | No | `5` |
+| `SCRAPE_INTERVAL` | Interval between polling cycles in seconds. | No | `120` |
+| `NETWORK_TAGS` | Include ASN/ISP/state network diagnosis tags (`on`/`off`). | No | `on` |
+| `MAX_CHUNKS_PER_CYCLE` | Max catch-up windows per collector per cycle (auto `5` when both CDN and DNS are enabled, else unlimited). | No | auto |
+| `API_429_MAX_RETRIES` | Retry budget for HTTP `429` rate-limit responses (separate from network error retries). | No | `6` |
+| `OVERLAP_SECONDS` | Overlap re-read from previous checkpoint to catch late-arriving logs. | No | `60` |
+| `BACKFILL_REQUEST_DELAY` | Pause in seconds between API pages/chunks. | No | `0.2` |
+| `GEO_CACHE_FILE` | Persistent city geocoding cache path. | No | `geo_cache.json` |
 
-### Backfill & Resiliency Configuration
-
-The exporter maintains a checkpoint file to ensure it can resume scraping from where it left off after a crash or maintenance downtime, up to the 48-hour API retention limit.
+### CDN Collector Configuration
 
 | Environment Variable | Description | Default |
 | :--- | :--- | :--- |
-| `CHECKPOINT_FILE` | Where progress is saved to resume after a restart. | `/data/checkpoint.json` |
-| `MAX_BACKFILL_HOURS` | Longest gap it will go back and fill (PerfOps retention limit is 48h). | `48` |
-| `RETENTION_SAFETY_MINUTES` | Stays clear of logs about to expire at the 48h edge. | `5` |
-| `BACKFILL_CHUNK_MINUTES` | Size of each catch-up window requested from the API. | `10` |
-| `OVERLAP_SECONDS` | Re-reads a little of the last window to catch late-arriving logs. | `60` |
-| `INGEST_LAG_SECONDS` | Optional delay before reading recent logs to wait for pipeline flush. | `0` |
-| `INITIAL_BACKFILL_HOURS` | Used for the very first run when no checkpoint exists. Defaults to 0 (today's behavior). Set to 48 for a full initial pull. | `0` |
-| `BACKFILL_REQUEST_DELAY` | Pause in seconds between catch-up requests. | `0.5` |
-| `MAX_PAGES_PER_WINDOW` | Safety limit on how many pages to fetch per time chunk. | `500` |
+| `CDN_ENABLED` | Enable/disable CDN raw-log collection (`on`/`off`). | `on` |
+| `INFLUXDB_BUCKET` | Target InfluxDB bucket for CDN raw logs. | `perfops-cdn` |
+| `CDN_FILTER` | Comma-separated CDN provider names (e.g. `"F5 CDN"`). Fails closed if unresolved. | `""` (all) |
+| `CHECKPOINT_FILE` | CDN progress checkpoint path. | `/data/checkpoint.json` |
+| `PAGE_LIMIT` / `CDN_PAGE_LIMIT` | Logs per page (clamped to PerfOps API max `200`). | `200` |
+| `MAX_PAGES_PER_WINDOW` | Max pages per window before adaptive splitting. | `100` |
+| `BACKFILL_CHUNK_MINUTES` | Catch-up chunk size in minutes (clamped `<= 60`). | `2` |
+| `MAX_BACKFILL_HOURS` | Max gap to backfill (PerfOps CDN retention is 48h). | `48` |
+| `INITIAL_BACKFILL_HOURS` | Initial backfill window when no CDN checkpoint exists. | `0` |
 
-> **Note on Backfill Behavior:** 
-> When the exporter restarts, it will fetch historical logs in smaller chunks (defined by `BACKFILL_CHUNK_MINUTES`) oldest-first until it reaches the present. If the outage exceeds `MAX_BACKFILL_HOURS` (48 hours), you will see a warning in the logs indicating an unrecoverable gap. Data replayed this way will be written to InfluxDB using the actual event time in the log instead of the scrape time, allowing accurate historical graph plotting.
+### DNS Collector Configuration
+
+| Environment Variable | Description | Default |
+| :--- | :--- | :--- |
+| `DNS_ENABLED` | Enable/disable DNS raw-log collection (`on`/`off`). | `off` (`on` in k8s template) |
+| `DNS_INFLUXDB_BUCKET` | Target InfluxDB bucket for DNS raw logs. | `perfops-dns` |
+| `DNS_MEASUREMENT` | InfluxDB measurement name for DNS raw logs. | `perfops_dns_logs` |
+| `DNS_TYPE` | PerfOps DNS dataset type: `provider` (authoritative DNS, e.g. F5 DNS) or `resolver`. | `provider` |
+| `DNS_FILTER` | Comma-separated DNS provider names (e.g. `"F5 DNS"`). Fails closed if unresolved. Leave empty for all providers (Phase 2). | `""` (all) |
+| `DNS_CHECKPOINT_FILE` | DNS progress checkpoint path. | `/data/dns_checkpoint.json` |
+| `DNS_PAGE_LIMIT` | Logs per page (clamped to PerfOps API max `200`). | `200` |
+| `DNS_MAX_PAGES_PER_WINDOW` | Max pages per window before adaptive splitting. | `100` |
+| `DNS_BACKFILL_CHUNK_MINUTES` | Catch-up chunk size in minutes (clamped `<= 60`). | `5` |
+| `DNS_MAX_BACKFILL_HOURS` | Max gap to backfill (PerfOps DNS retention is 7 days = 168h). | `168` |
+| `DNS_INITIAL_BACKFILL_HOURS` | Initial backfill window when no DNS checkpoint exists. | `0` |
+
+## CLI Diagnostic & One-Shot Modes
+
+```bash
+# 1. Inspect live DNS providers & parse sample raw-log rows (no InfluxDB writes)
+PERFOPS_API_KEY="..." DNS_FILTER="F5 DNS" python3 exporter/perfops_exporter.py --inspect-dns
+
+# 2. One-shot idempotent refetch for DNS (or cdn / both) without touching checkpoints
+python3 exporter/perfops_exporter.py --target dns \
+  --refetch-start "2026-12-04T12:00:00Z" --refetch-end "2026-12-04T13:00:00Z"
+
+# 3. One-shot CDN comparison backfill
+python3 exporter/perfops_exporter.py \
+  --compare-start "2026-12-04T00:00:00Z" --compare-end "2026-12-04T12:00:00Z"
+```
+
+## Running Unit Tests
+
+```bash
+python3 -m unittest discover -s exporter/tests -v
+```
 
 ## Running Locally
 
-1. **Clone the repository:**
+1. **Install dependencies:**
    ```bash
-   git clone <repository_url>
-   cd perfops-exporter/exporter
-   ```
-
-2. **Install dependencies:**
-   ```bash
+   cd exporter
    pip install -r requirements.txt
    ```
-
-3. **Set the required environment variables and run the exporter:**
+2. **Export environment variables and run:**
    ```bash
    export PERFOPS_API_KEY="your_perfops_api_key_here"
    export INFLUXDB_TOKEN="your_influxdb_token_here"
    export INFLUXDB_URL="http://localhost:8086"
-   python perfops_exporter.py
+   export INFLUXDB_ORG="F5"
+   export CDN_ENABLED="on"
+   export CDN_FILTER="F5 CDN"
+   export DNS_ENABLED="on"
+   export DNS_FILTER="F5 DNS"
+   python3 perfops_exporter.py
    ```
 
 ## Running with Docker
 
-1. **Build the Docker image:**
-   ```bash
-   cd exporter
-   docker build -t perfops-exporter:latest .
-   ```
-
-2. **Run the container:**
-   ```bash
-   docker run -d \
-     -e PERFOPS_API_KEY="your_api_key_here" \
-     -e INFLUXDB_TOKEN="your_influxdb_token_here" \
-     -e INFLUXDB_URL="http://your-influx-server:8086" \
-     perfops-exporter:latest
-   ```
+```bash
+cd exporter
+docker build -t perfops-exporter:latest .
+docker run -d \
+  -e PERFOPS_API_KEY="your_api_key_here" \
+  -e INFLUXDB_TOKEN="your_influxdb_token_here" \
+  -e INFLUXDB_URL="http://your-influx-server:8086" \
+  -e INFLUXDB_ORG="F5" \
+  -e CDN_ENABLED="on" -e CDN_FILTER="F5 CDN" \
+  -e DNS_ENABLED="on" -e DNS_FILTER="F5 DNS" \
+  perfops-exporter:latest
+```
 
 ## Kubernetes Deployment
 
-A deployment manifest is provided for deploying the exporter to a Kubernetes cluster. 
-
-1. **Create a Kubernetes Secret for your API keys:**
+1. **Create the Kubernetes Secret:**
    ```bash
    kubectl create secret generic perfops-secret \
      --from-literal=PERFOPS_API_KEY='your_api_key_here' \
      --from-literal=INFLUXDB_TOKEN='your_influxdb_token_here'
    ```
-
-2. **Update the Deployment Configuration:**
-   Edit the `perfops-exporter-deployment.yaml` file to replace `ghcr.io/drpotters/perfops-exporter:latest` with the actual path to your container registry. Update the `INFLUXDB_URL` pointing to your InfluxDB service.
-
-3. **Apply the deployment:**
+2. **Ensure the `perfops-dns` bucket exists** in InfluxDB (see `f5xc-perfops/dns/setup-dns-buckets.sh`) and that `INFLUXDB_TOKEN` has Write permission on both `perfops-cdn` and `perfops-dns`.
+3. **Apply [perfops-exporter-deployment.yaml](perfops-exporter-deployment.yaml):**
    ```bash
    kubectl apply -f perfops-exporter-deployment.yaml
    ```
 
 ## CI/CD Pipeline
 
-The repository includes a GitHub Actions workflow (`.github/workflows/docker-build.yml`) that builds the Docker image and pushes it to the **GitHub Container Registry** (`ghcr.io`) whenever the exporter changes.
-
-**Triggers:** the workflow runs on pushes to any branch, on version tags (`v*.*.*`), and on pull requests, but only when files under `exporter/` (or the workflow file itself) are modified. Unrelated changes do not produce a new image. It can also be started manually via `workflow_dispatch`.
-
-**Authentication:** no repository secrets are required. The workflow uses the built-in `GITHUB_TOKEN` with `packages: write` permission.
-
-**Published tags:**
+The repository includes a GitHub Actions workflow (`.github/workflows/docker-build.yml`) that builds the Docker image and pushes it to `ghcr.io` whenever files under `exporter/` (or the workflow file) change.
 
 | Tag | Description |
 | --- | --- |
@@ -139,41 +177,19 @@ The repository includes a GitHub Actions workflow (`.github/workflows/docker-bui
 | `ghcr.io/drpotters/perfops-exporter:<branch>` | Moving tag tracking the branch. |
 | `ghcr.io/drpotters/perfops-exporter:latest` | Newest build from the default branch. |
 
-Pull requests build the image to validate the Dockerfile but do not push it.
-
-### Versioning
-
-Every build produces a new immutable version tag, so if `latest` misbehaves you can pin a deployment to a known-good version instead of rolling back the code.
-
-**Releasing a specific version (preferred):** push a git tag and that exact version is built and published.
-
-```bash
-git tag v1.2.0
-git push origin v1.2.0
-```
-
-**Automatic versioning:** a build on the default branch with no git tag automatically gets the next patch version, derived from the highest existing `vX.Y.Z` tag (for example `v1.2.0` → `v1.2.1`). The first ever build is `v0.0.1`. The counter lives in git tags, so no extra state or secrets are needed.
-
-`latest` only moves for builds from the default branch, so feature-branch builds never overwrite it.
-
-**Pinning a deployment to a version:** replace `latest` in `perfops-exporter-deployment.yaml` with the version you want.
-
-```yaml
-image: ghcr.io/drpotters/perfops-exporter:v1.2.0
-```
-
-> **Note:** the package is private by default. To pull it from a Kubernetes cluster, either make the package public in the repository's package settings or create an image pull secret.
-
 ## Project Structure
 
 ```text
 perfops-exporter/
 ├── .github/
 │   └── workflows/
-│       └── docker-build.yml   # CI: build & push the image to ghcr.io
+│       └── docker-build.yml              # CI: build & push image to ghcr.io
 ├── exporter/
-│   ├── Dockerfile             # Multi-stage lightweight Dockerfile
-│   ├── perfops_exporter.py    # Main exporter script
-│   └── requirements.txt       # Python dependencies
-└── perfops-exporter-deployment.yaml # Kubernetes Deployment manifest
+│   ├── Dockerfile                        # Multi-stage lightweight Dockerfile
+│   ├── perfops_exporter.py               # Main CDN + DNS exporter script
+│   ├── requirements.txt                  # Python dependencies
+│   └── tests/
+│       └── test_perfops_exporter.py      # Unit tests (pagination, DNS parsing, filters)
+├── perfops-exporter-deployment.yaml      # Single-pod Kubernetes Deployment + PVC
+└── README.md
 ```

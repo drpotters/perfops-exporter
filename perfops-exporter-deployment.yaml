@@ -1,6 +1,6 @@
-# perfops-exporter.yaml
-# --- PERSISTENT VOLUME CLAIM ---                                    # NEW
-# Stores the geocoding cache (geo_cache.json) across pod restarts.
+# perfops-exporter-deployment.yaml
+# --- PERSISTENT VOLUME CLAIM ---
+# Stores the geocoding cache (geo_cache.json) and independent CDN/DNS/compare checkpoints across pod restarts.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -13,23 +13,23 @@ spec:
   # storageClassName: standard   # uncomment/set if your cluster has no default StorageClass
   resources:
     requests:
-      storage: 100Mi              # the cache is only KBs; this is plenty
+      storage: 100Mi              # cache + checkpoints are only KBs; this is plenty
 ---
 # --- DEPLOYMENT ---
-# Manages the lifecycle of the perfops-exporter pod. 
+# Single-pod deployment running both CDN and DNS raw-log collectors.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: perfops-exporter
   labels:
     app: perfops-exporter
-spec:  # Ensures one replica of the pod is always running. 
+spec:  # Ensures one replica of the pod is always running (ReadWriteOnce PVC).
   replicas: 1
   strategy:
     type: Recreate
   selector:
     matchLabels:
-      app: perfops-exporter  # Blueprint for the pods created by this Deployment. 
+      app: perfops-exporter
   template:
     metadata:
       labels:
@@ -43,7 +43,7 @@ spec:  # Ensures one replica of the pod is always running.
         # (.github/workflows/docker-build.yml).
         image: ghcr.io/drpotters/perfops-exporter:latest
         imagePullPolicy: Always
-        # Securely inject the API keys and configurations from a Kubernetes Secret/ConfigMap. 
+        # Securely inject the API keys and configurations from a Kubernetes Secret.
         env:
         - name: PERFOPS_API_KEY
           valueFrom:
@@ -58,53 +58,96 @@ spec:  # Ensures one replica of the pod is always running.
         - name: INFLUXDB_URL
           value: "http://influxdb.monitoring.svc.cluster.local:8086"
         - name: INFLUXDB_ORG
-          value: "perfops"
-        - name: INFLUXDB_BUCKET
-          value: "perfops-cdn"
+          value: "F5"
         - name: INFLUX_BATCH_SIZE
           value: "5000"
+        - name: INFLUX_TIMEOUT_MS
+          value: "30000"
+        - name: INFLUX_WRITE_RETRIES
+          value: "5"
         - name: SCRAPE_INTERVAL
           value: "120"
-        - name: CHECKPOINT_FILE
-          value: "/data/checkpoint.json"
-        - name: MAX_BACKFILL_HOURS
-          value: "48"
-        - name: RETENTION_SAFETY_MINUTES
-          value: "5"
-        - name: BACKFILL_CHUNK_MINUTES
-          value: "2"
+        - name: BACKFILL_REQUEST_DELAY
+          value: "0.2"
         - name: OVERLAP_SECONDS
           value: "60"
         - name: INGEST_LAG_SECONDS
           value: "0"
-        - name: BACKFILL_REQUEST_DELAY
-          value: "0.2"
+        - name: RETENTION_SAFETY_MINUTES
+          value: "5"
+        - name: NETWORK_TAGS
+          value: "on"
+        # Interleave up to 5 chunks per collector per cycle during catch-up so neither
+        # CDN nor DNS backfills starve the other in a single pod.
+        - name: MAX_CHUNKS_PER_CYCLE
+          value: "5"
+
+        # --- CDN Raw Logs Collector ---
+        - name: CDN_ENABLED
+          value: "on"
+        - name: INFLUXDB_BUCKET
+          value: "perfops-cdn"
+        - name: CHECKPOINT_FILE
+          value: "/data/checkpoint.json"
+        - name: MAX_BACKFILL_HOURS
+          value: "48"
+        - name: BACKFILL_CHUNK_MINUTES
+          value: "2"
+        # PerfOps API hard limit is 200 raw logs per page.
         - name: PAGE_LIMIT
-          value: "10000"
+          value: "200"
         - name: MAX_PAGES_PER_WINDOW
           value: "100"
+        # Filter raw logs to specific CDN providers by name (comma-separated, e.g. "F5 CDN").
+        - name: CDN_FILTER
+          value: "F5 CDN"
+
+        # --- DNS Raw Logs Collector ---
+        - name: DNS_ENABLED
+          value: "on"
+        - name: DNS_INFLUXDB_BUCKET
+          value: "perfops-dns"
+        - name: DNS_MEASUREMENT
+          value: "perfops_dns_logs"
+        # "provider" = authoritative DNS providers (e.g. F5 DNS); "resolver" = public resolvers
+        - name: DNS_TYPE
+          value: "provider"
+        - name: DNS_CHECKPOINT_FILE
+          value: "/data/dns_checkpoint.json"
+        # PerfOps retains DNS raw logs for up to 7 days (168 hours).
+        - name: DNS_MAX_BACKFILL_HOURS
+          value: "168"
+        - name: DNS_INITIAL_BACKFILL_HOURS
+          value: "0"
+        - name: DNS_BACKFILL_CHUNK_MINUTES
+          value: "5"
+        # PerfOps API hard limit is 200 raw logs per page.
+        - name: DNS_PAGE_LIMIT
+          value: "200"
+        - name: DNS_MAX_PAGES_PER_WINDOW
+          value: "100"
+        # Phase 1: strictly F5 DNS (provider ID 201). Phase 2: set empty ("") to pull all DNS providers.
+        - name: DNS_FILTER
+          value: "F5 DNS"
+
+        # --- Shared Geocoding Cache ---
         - name: GEO_CACHE_FILE
           value: "/data/geo_cache.json"
         - name: GEOCODER_USER_AGENT
           value: "perfops-exporter (your-team@yourcompany.com)"
         - name: PYTHONUNBUFFERED
           value: "1"
-        # Optional: Filter raw logs to specific CDN providers by name (comma-separated, e.g. "F5,Cloudflare")
-        # Leave empty or omit to fetch data for all CDNs.
-        - name: CDN_FILTER
-          value: ""
+
         resources:
           requests:
             cpu: "100m"
             memory: "128Mi"
           limits:
             cpu: "500m"
-            memory: "512Mi"
-        # NEW: mount the PVC
+            memory: "768Mi"
         volumeMounts:
           - name: exporter-data
             mountPath: /data
-      # NEW: link the PVC to the pod
       volumes:
         - name: exporter-data
           persistentVolumeClaim:
