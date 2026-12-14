@@ -6,9 +6,11 @@ import os
 import re
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import requests
+from requests.adapters import HTTPAdapter
 from influxdb_client import InfluxDBClient, Point, WritePrecision
 from influxdb_client.client.write_api import SYNCHRONOUS
 from influxdb_client.rest import ApiException
@@ -18,6 +20,23 @@ from geopy.extra.rate_limiter import RateLimiter
 # --- Helpers for configuration parsing ---------------------------------------------------
 API_MAX_PAGE_LIMIT = 200          # PerfOps API hard cap on /analytics/{cdn,dns}/raw-logs
 API_MAX_WINDOW_MINUTES = 60       # PerfOps API hard cap: dateTimeTo - dateTimeFrom <= 3600s
+MAX_FETCH_CONCURRENCY = 16
+
+
+def clamp_fetch_concurrency(raw_val, env_name="FETCH_CONCURRENCY", default_val=5):
+    try:
+        val = int(raw_val)
+    except (TypeError, ValueError):
+        print(f"WARNING: {env_name}='{raw_val}' is not an integer; using {default_val}.")
+        return default_val
+    if val > MAX_FETCH_CONCURRENCY:
+        print(f"WARNING: {env_name}={val} exceeds max concurrency of {MAX_FETCH_CONCURRENCY}; "
+              f"clamping to {MAX_FETCH_CONCURRENCY}.")
+        return MAX_FETCH_CONCURRENCY
+    if val < 1:
+        print(f"WARNING: {env_name}={val} must be >= 1; using 1.")
+        return 1
+    return val
 
 
 def _env_bool(name, default="off"):
@@ -133,6 +152,14 @@ DNS_PAGE_LIMIT = clamp_page_limit(
 MAX_PAGES_PER_WINDOW = int(os.environ.get("MAX_PAGES_PER_WINDOW", "100"))
 DNS_MAX_PAGES_PER_WINDOW = int(os.environ.get("DNS_MAX_PAGES_PER_WINDOW", "100"))
 API_429_MAX_RETRIES = int(os.environ.get("API_429_MAX_RETRIES", "6"))
+FETCH_CONCURRENCY = clamp_fetch_concurrency(os.environ.get("FETCH_CONCURRENCY", "5"))
+
+# Shared HTTP session with keep-alive connection pooling sized for concurrent page fetches
+HTTP_SESSION = requests.Session()
+_pool_size = max(10, FETCH_CONCURRENCY * 2)
+_http_adapter = HTTPAdapter(pool_connections=_pool_size, pool_maxsize=_pool_size)
+HTTP_SESSION.mount("https://", _http_adapter)
+HTTP_SESSION.mount("http://", _http_adapter)
 # Optional cap on catch-up chunks per collector per cycle so CDN and DNS interleave cleanly
 # during long backfills in a single pod. Empty = auto (5 if both enabled, else unlimited).
 _raw_max_chunks = os.environ.get("MAX_CHUNKS_PER_CYCLE", "").strip()
@@ -298,7 +325,7 @@ def load_dns_states():
     global dns_state_map, dns_states_loaded_at
     print("[dns] Loading DNS US states...")
     try:
-        response = requests.get(DNS_STATES_URL, headers=HEADERS, timeout=30)
+        response = HTTP_SESSION.get(DNS_STATES_URL, headers=HEADERS, timeout=30)
         response.raise_for_status()
         new_map = {
             str(s.get("id")): s.get("name")
@@ -837,11 +864,12 @@ class RawLogCollector:
         self.providers_loaded_at = 0.0
         self.filter_ids = []
         self._warned_effective_limit = False
+        self.session = HTTP_SESSION
 
     def load_providers(self):
         print(f"{self.tag} Loading {self.name.upper()} providers...")
         try:
-            response = requests.get(self.providers_url, headers=HEADERS, timeout=30)
+            response = self.session.get(self.providers_url, headers=HEADERS, timeout=30)
             response.raise_for_status()
             new_map = {
                 str(p.get('id')): p.get('name') or f"Provider_{p.get('id')}"
@@ -924,6 +952,48 @@ class RawLogCollector:
             json.dump({"last_end_time": end_time.isoformat()}, f)
         os.replace(tmp, self.checkpoint_file)
 
+    def _fetch_page(self, date_from: str, date_to: str, page: int):
+        """Fetch a single raw-logs page using the pooled HTTP session with 429 and transient retries.
+        Returns (True, body_dict) on success or (False, None) on failure."""
+        params = dict(self.extra_params)
+        params.update({
+            "dateTimeFrom": date_from,
+            "dateTimeTo": date_to,
+            "page": page,
+            "pagelimit": self.page_limit,
+            "order": "asc",
+        })
+        if self.filter_ids:
+            params["providers"] = ",".join(self.filter_ids)
+
+        error_retries = 0
+        rate_limit_retries = 0
+        while True:
+            try:
+                response = self.session.get(self.raw_logs_url, headers=HEADERS, params=params, timeout=30)
+                if response.status_code == 429:
+                    rate_limit_retries += 1
+                    if rate_limit_retries > API_429_MAX_RETRIES:
+                        print(f"{self.tag} Rate limited {rate_limit_retries} times; giving up on window.")
+                        return False, None
+                    default_wait = min(120, 5 * rate_limit_retries)
+                    retry_after = _parse_retry_after(
+                        response.headers.get("Retry-After"), default_wait=default_wait
+                    )
+                    print(f"{self.tag} Rate limited (429, attempt {rate_limit_retries}/{API_429_MAX_RETRIES}), "
+                          f"retrying after {retry_after}s...")
+                    time.sleep(retry_after)
+                    continue
+                response.raise_for_status()
+                return True, response.json()
+            except requests.exceptions.RequestException as e:
+                print(f"{self.tag} Error fetching data from PerfOps API: {e} | "
+                      f"Body: {getattr(e.response, 'text', '')[:300]}")
+                error_retries += 1
+                if error_retries >= 3:
+                    return False, None
+                time.sleep(2 ** error_retries)
+
     def fetch_window(self, write_api, start_time: datetime, end_time: datetime):
         """Fetch one window and write it. Returns (status, info):
         FETCH_OK, FETCH_FAILED, or FETCH_TRUNCATED with info = (rows, min_ts_ns, max_ts_ns)
@@ -932,7 +1002,6 @@ class RawLogCollector:
         date_to = end_time.strftime('%Y-%m-%d %H:%M:%S')
         fallback_ns = int(end_time.timestamp() * 1e9)
 
-        page = 1
         pages_fetched = 0
         total_points = 0
         logged_missing_ts = False
@@ -941,49 +1010,20 @@ class RawLogCollector:
         max_ts_ns = None
         hit_max_pages = False
         effective_limit = self.page_limit
+        pending_points = []
 
-        while page <= self.max_pages_per_window:
-            params = dict(self.extra_params)
-            params.update({
-                "dateTimeFrom": date_from,
-                "dateTimeTo": date_to,
-                "page": page,
-                "pagelimit": self.page_limit,
-                "order": "asc",
-            })
-            if self.filter_ids:
-                params["providers"] = ",".join(self.filter_ids)
+        def flush_pending(force=False):
+            while len(pending_points) >= INFLUX_BATCH_SIZE or (force and pending_points):
+                batch = pending_points[:INFLUX_BATCH_SIZE]
+                del pending_points[:INFLUX_BATCH_SIZE]
+                if not write_with_retry(write_api, batch, bucket=self.bucket, log_prefix=self.tag):
+                    return False
+            return True
 
-            error_retries = 0
-            rate_limit_retries = 0
-            response = None
-            while True:
-                try:
-                    response = requests.get(self.raw_logs_url, headers=HEADERS, params=params, timeout=30)
-                    if response.status_code == 429:
-                        rate_limit_retries += 1
-                        if rate_limit_retries > API_429_MAX_RETRIES:
-                            print(f"{self.tag} Rate limited {rate_limit_retries} times; giving up on window.")
-                            return FETCH_FAILED, None
-                        default_wait = min(120, 5 * rate_limit_retries)
-                        retry_after = _parse_retry_after(
-                            response.headers.get("Retry-After"), default_wait=default_wait
-                        )
-                        print(f"{self.tag} Rate limited (429, attempt {rate_limit_retries}/{API_429_MAX_RETRIES}), "
-                              f"retrying after {retry_after}s...")
-                        time.sleep(retry_after)
-                        continue
-                    response.raise_for_status()
-                    break
-                except requests.exceptions.RequestException as e:
-                    print(f"{self.tag} Error fetching data from PerfOps API: {e} | "
-                          f"Body: {getattr(e.response, 'text', '')[:300]}")
-                    error_retries += 1
-                    if error_retries >= 3:
-                        return FETCH_FAILED, None
-                    time.sleep(2 ** error_retries)
+        def process_page_body(page_num, body):
+            nonlocal pages_fetched, total_points, logged_missing_ts, prev_page_hash
+            nonlocal min_ts_ns, max_ts_ns, effective_limit
 
-            body = response.json()
             echoed_limit = body.get("pagelimit")
             if isinstance(echoed_limit, int) and echoed_limit > 0 and echoed_limit < effective_limit:
                 if not self._warned_effective_limit:
@@ -994,25 +1034,24 @@ class RawLogCollector:
 
             result_array = body.get('result', [])
             if not result_array or 'data' not in result_array[0] or not result_array[0]['data']:
-                break
+                return "empty", 0
 
             data_block = result_array[0]['data'][0]
             columns = data_block.get('columns', [])
             values = data_block.get('values', [])
-
             if not columns or not values:
-                break
+                return "empty", 0
 
             # Detect if the API is ignoring `page` and returning identical rows
             page_hash = hashlib.md5(json.dumps(values, sort_keys=True).encode()).hexdigest()
             if page_hash == prev_page_hash:
-                print(f"{self.tag} WARNING: Page {page} returned identical data to page {page - 1}. "
+                print(f"{self.tag} WARNING: Page {page_num} returned identical data to page {page_num - 1}. "
                       f"API may be ignoring pagination parameters. Stopping early.")
-                break
+                return "duplicate", 0
             prev_page_hash = page_hash
 
             col_idx = {name: idx for idx, name in enumerate(columns)}
-            points = []
+            page_points = []
             for row in values:
                 row_ts = extract_timestamp(row, col_idx, -1)
                 if row_ts != -1:
@@ -1020,34 +1059,101 @@ class RawLogCollector:
                     max_ts_ns = row_ts if max_ts_ns is None else max(max_ts_ns, row_ts)
                 pt = self.point_builder(self, row, col_idx, fallback_ns)
                 if pt:
-                    points.append(pt)
+                    page_points.append(pt)
 
-            if not logged_missing_ts and len(points) > 0:
+            if not logged_missing_ts and len(page_points) > 0:
                 if extract_timestamp(values[0], col_idx, -1) == -1:
                     print(f"{self.tag} Warning: No valid timestamp column found. Available columns: {columns}")
                     logged_missing_ts = True
 
-            if points:
-                for i in range(0, len(points), INFLUX_BATCH_SIZE):
-                    batch = points[i:i + INFLUX_BATCH_SIZE]
-                    if not write_with_retry(write_api, batch, bucket=self.bucket, log_prefix=self.tag):
-                        return FETCH_FAILED, None
-                total_points += len(points)
+            if page_points:
+                pending_points.extend(page_points)
+                total_points += len(page_points)
                 pages_fetched += 1
+                if not flush_pending(force=False):
+                    return "write_failed", len(values)
 
-            total_reported = body.get("total")
-            if len(values) < effective_limit:
-                break
-            if isinstance(total_reported, int) and total_reported >= 0 and page * effective_limit >= total_reported:
-                break
+            return "ok", len(values)
 
-            if page == self.max_pages_per_window:
+        # Page 1: fetched first to learn effective_limit and total row count
+        ok, body1 = self._fetch_page(date_from, date_to, 1)
+        if not ok:
+            return FETCH_FAILED, None
+
+        outcome, count1 = process_page_body(1, body1)
+        if outcome == "write_failed":
+            return FETCH_FAILED, None
+
+        total_reported = body1.get("total")
+        need_more = (
+            outcome == "ok"
+            and count1 >= effective_limit
+            and not (isinstance(total_reported, int) and total_reported >= 0 and effective_limit >= total_reported)
+        )
+
+        if need_more:
+            if self.max_pages_per_window == 1:
                 hit_max_pages = True
-                break
+            elif isinstance(total_reported, int) and total_reported > effective_limit and FETCH_CONCURRENCY > 1:
+                # Parallel path: we know exact page count from page 1's `total`
+                total_pages = math.ceil(total_reported / effective_limit)
+                last_page = min(total_pages, self.max_pages_per_window)
+                workers = min(FETCH_CONCURRENCY, last_page - 1)
+                stopped_early = False
+                with ThreadPoolExecutor(max_workers=workers) as executor:
+                    futures = {}
+                    for p in range(2, last_page + 1):
+                        if BACKFILL_REQUEST_DELAY > 0:
+                            time.sleep(BACKFILL_REQUEST_DELAY)
+                        futures[p] = executor.submit(self._fetch_page, date_from, date_to, p)
 
-            page += 1
-            if BACKFILL_REQUEST_DELAY > 0:
-                time.sleep(BACKFILL_REQUEST_DELAY)
+                    for p in range(2, last_page + 1):
+                        p_ok, p_body = futures[p].result()
+                        if not p_ok:
+                            for rem in range(p + 1, last_page + 1):
+                                futures[rem].cancel()
+                            return FETCH_FAILED, None
+                        p_outcome, _ = process_page_body(p, p_body)
+                        if p_outcome == "write_failed":
+                            for rem in range(p + 1, last_page + 1):
+                                futures[rem].cancel()
+                            return FETCH_FAILED, None
+                        if p_outcome in ("empty", "duplicate"):
+                            for rem in range(p + 1, last_page + 1):
+                                futures[rem].cancel()
+                            stopped_early = True
+                            break
+
+                if not stopped_early and total_pages > self.max_pages_per_window:
+                    hit_max_pages = True
+            else:
+                # Sequential fallback (missing `total` or FETCH_CONCURRENCY=1)
+                page = 2
+                while page <= self.max_pages_per_window:
+                    if BACKFILL_REQUEST_DELAY > 0:
+                        time.sleep(BACKFILL_REQUEST_DELAY)
+                    p_ok, p_body = self._fetch_page(date_from, date_to, page)
+                    if not p_ok:
+                        return FETCH_FAILED, None
+                    p_outcome, p_count = process_page_body(page, p_body)
+                    if p_outcome == "write_failed":
+                        return FETCH_FAILED, None
+                    if p_outcome in ("empty", "duplicate"):
+                        break
+
+                    p_total = p_body.get("total")
+                    if p_count < effective_limit:
+                        break
+                    if isinstance(p_total, int) and p_total >= 0 and page * effective_limit >= p_total:
+                        break
+                    if page == self.max_pages_per_window:
+                        hit_max_pages = True
+                        break
+                    page += 1
+
+        # Flush any remaining buffered points (< INFLUX_BATCH_SIZE)
+        if not flush_pending(force=True):
+            return FETCH_FAILED, None
 
         ts_range_info = ""
         if min_ts_ns and max_ts_ns:
@@ -1209,7 +1315,7 @@ class RawLogCollector:
             params["providers"] = ",".join(self.filter_ids)
 
         print(f"{self.tag} Querying {self.raw_logs_url} params={params}")
-        r = requests.get(self.raw_logs_url, headers=HEADERS, params=params, timeout=30)
+        r = self.session.get(self.raw_logs_url, headers=HEADERS, params=params, timeout=30)
         r.raise_for_status()
         body = r.json()
         print(f"{self.tag} Response meta: total={body.get('total')}, pagelimit={body.get('pagelimit')}, "
@@ -1292,7 +1398,7 @@ def api_get(url, params, timeout=120, attempts=4):
     """GET with retry on 429 / 5xx / network errors. Returns parsed JSON or None."""
     for attempt in range(1, attempts + 1):
         try:
-            r = requests.get(url, headers=HEADERS, params=params, timeout=timeout)
+            r = HTTP_SESSION.get(url, headers=HEADERS, params=params, timeout=timeout)
             if r.status_code == 429 or r.status_code >= 500:
                 wait = _parse_retry_after(r.headers.get("Retry-After"), default_wait=min(120, 10 * attempt))
                 print(f"[compare] HTTP {r.status_code} from {url}; retry in {wait}s")
@@ -1667,6 +1773,7 @@ def main():
     ) or "none"
     print(f"Starting PerfOps to InfluxDB exporter ({INFLUXDB_URL}, org={INFLUXDB_ORG}). "
           f"Collectors: [{collector_desc}] | NETWORK_TAGS={NETWORK_TAGS} | "
+          f"FETCH_CONCURRENCY={FETCH_CONCURRENCY} | "
           f"MAX_CHUNKS_PER_CYCLE={max_chunks or 'unlimited'} | "
           f"COMPARE={'on' if COMPARE else 'off'}"
           + (f" -> {COMPARE_MEASUREMENT}, min {COMPARE_MIN_TESTS:g} F5 tests/network-hour" if COMPARE else ""))

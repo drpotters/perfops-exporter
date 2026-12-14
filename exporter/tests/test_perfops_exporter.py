@@ -174,6 +174,12 @@ class TestConfigSafeguards(unittest.TestCase):
         self.assertEqual(pe.clamp_chunk_minutes("5", "DNS_BACKFILL_CHUNK_MINUTES", 5), 5)
         self.assertEqual(pe.clamp_chunk_minutes("0", "DNS_BACKFILL_CHUNK_MINUTES", 5), 5)
 
+    def test_clamp_fetch_concurrency(self):
+        self.assertEqual(pe.clamp_fetch_concurrency("5"), 5)
+        self.assertEqual(pe.clamp_fetch_concurrency("100"), pe.MAX_FETCH_CONCURRENCY)
+        self.assertEqual(pe.clamp_fetch_concurrency("0"), 1)
+        self.assertEqual(pe.clamp_fetch_concurrency("bad"), 5)
+
 
 class TestDnspingParserAndPoints(unittest.TestCase):
     def setUp(self):
@@ -319,7 +325,7 @@ class TestPaginationSplittingAndRetries(unittest.TestCase):
         start = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
         end = datetime(2026, 12, 4, 12, 5, 0, tzinfo=timezone.utc)
 
-        with mock.patch.object(pe.requests, "get", side_effect=responses) as mock_get, \
+        with mock.patch.object(pe.HTTP_SESSION, "get", side_effect=responses) as mock_get, \
              mock.patch.object(pe, "BACKFILL_REQUEST_DELAY", 0):
             status, _ = self.dns_col.fetch_window(write_api, start, end)
 
@@ -348,7 +354,7 @@ class TestPaginationSplittingAndRetries(unittest.TestCase):
         start = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
         end = datetime(2026, 12, 4, 12, 5, 0, tzinfo=timezone.utc)
 
-        with mock.patch.object(pe.requests, "get", side_effect=responses) as mock_get, \
+        with mock.patch.object(pe.HTTP_SESSION, "get", side_effect=responses) as mock_get, \
              mock.patch.object(pe, "BACKFILL_REQUEST_DELAY", 0):
             status, _ = self.dns_col.fetch_window(write_api, start, end)
 
@@ -371,7 +377,7 @@ class TestPaginationSplittingAndRetries(unittest.TestCase):
         start = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
         end = datetime(2026, 12, 4, 12, 5, 0, tzinfo=timezone.utc)
 
-        with mock.patch.object(pe.requests, "get", side_effect=responses), \
+        with mock.patch.object(pe.HTTP_SESSION, "get", side_effect=responses), \
              mock.patch.object(pe.time, "sleep") as mock_sleep, \
              mock.patch.object(pe, "BACKFILL_REQUEST_DELAY", 0):
             status, _ = self.dns_col.fetch_window(write_api, start, end)
@@ -397,7 +403,7 @@ class TestPaginationSplittingAndRetries(unittest.TestCase):
             return self._dns_payload(small_page_a, page=1, pagelimit=200, total=10)
 
         write_api = mock.MagicMock()
-        with mock.patch.object(pe.requests, "get", side_effect=responder) as mock_get, \
+        with mock.patch.object(pe.HTTP_SESSION, "get", side_effect=responder) as mock_get, \
              mock.patch.object(pe, "BACKFILL_REQUEST_DELAY", 0):
             ok = self.dns_col.fetch_range(write_api, start, end)
 
@@ -453,7 +459,7 @@ class TestPaginationSplittingAndRetries(unittest.TestCase):
             point_builder=pe.build_dns_point,
         )
         prov_resp = FakeResponse(200, [{"id": 201, "name": "F5 DNS"}])
-        with mock.patch.object(pe.requests, "get", return_value=prov_resp):
+        with mock.patch.object(pe.HTTP_SESSION, "get", return_value=prov_resp):
             col.load_providers()
         self.assertFalse(col.filter_ready())
         self.assertEqual(col.filter_ids, [])
@@ -471,6 +477,61 @@ class TestPaginationSplittingAndRetries(unittest.TestCase):
         self.assertTrue(has_more)
         self.assertEqual(mock_fetch.call_count, 2)
         self.assertGreater(self.dns_col.load_checkpoint(), now - timedelta(minutes=25))
+
+    def test_influx_batching_across_pages(self):
+        # 3 pages x 200 rows = 600 points; with INFLUX_BATCH_SIZE=250 -> 3 writes of [250, 250, 100]
+        pages = {
+            1: [make_dns_row(ts_ms=1796389100000 + i * 10, node=f"p1-{i}") for i in range(200)],
+            2: [make_dns_row(ts_ms=1796389200000 + i * 10, node=f"p2-{i}") for i in range(200)],
+            3: [make_dns_row(ts_ms=1796389300000 + i * 10, node=f"p3-{i}") for i in range(200)],
+        }
+
+        def responder(*args, **kwargs):
+            p = kwargs["params"]["page"]
+            return self._dns_payload(pages[p], page=p, pagelimit=200, total=600)
+
+        write_api = mock.MagicMock()
+        start = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+        end = datetime(2026, 12, 4, 12, 5, 0, tzinfo=timezone.utc)
+
+        with mock.patch.object(pe.HTTP_SESSION, "get", side_effect=responder), \
+             mock.patch.object(pe, "INFLUX_BATCH_SIZE", 250), \
+             mock.patch.object(pe, "FETCH_CONCURRENCY", 4), \
+             mock.patch.object(pe, "BACKFILL_REQUEST_DELAY", 0):
+            status, _ = self.dns_col.fetch_window(write_api, start, end)
+
+        self.assertEqual(status, pe.FETCH_OK)
+        batch_sizes = [len(call.kwargs["record"]) for call in write_api.write.call_args_list]
+        self.assertEqual(batch_sizes, [250, 250, 100])
+
+    def test_parallel_page_fetching_and_single_batch(self):
+        # 5 pages x 200 rows = 1000 points with INFLUX_BATCH_SIZE=5000 -> 1 single InfluxDB write
+        pages = {
+            p: [make_dns_row(ts_ms=1796389000000 + p * 10000 + i * 10, node=f"p{p}-{i}") for i in range(200)]
+            for p in range(1, 6)
+        }
+        requested_pages = []
+
+        def responder(*args, **kwargs):
+            p = kwargs["params"]["page"]
+            requested_pages.append(p)
+            return self._dns_payload(pages[p], page=p, pagelimit=200, total=1000)
+
+        write_api = mock.MagicMock()
+        start = datetime(2026, 12, 4, 12, 0, 0, tzinfo=timezone.utc)
+        end = datetime(2026, 12, 4, 12, 5, 0, tzinfo=timezone.utc)
+
+        with mock.patch.object(pe.HTTP_SESSION, "get", side_effect=responder), \
+             mock.patch.object(pe, "INFLUX_BATCH_SIZE", 5000), \
+             mock.patch.object(pe, "FETCH_CONCURRENCY", 4), \
+             mock.patch.object(pe, "BACKFILL_REQUEST_DELAY", 0):
+            status, _ = self.dns_col.fetch_window(write_api, start, end)
+
+        self.assertEqual(status, pe.FETCH_OK)
+        self.assertEqual(requested_pages[0], 1)
+        self.assertEqual(sorted(requested_pages), [1, 2, 3, 4, 5])
+        self.assertEqual(write_api.write.call_count, 1)
+        self.assertEqual(len(write_api.write.call_args.kwargs["record"]), 1000)
 
 
 if __name__ == "__main__":

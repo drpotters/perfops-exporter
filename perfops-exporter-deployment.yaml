@@ -68,7 +68,9 @@ spec:  # Ensures one replica of the pod is always running (ReadWriteOnce PVC).
         - name: SCRAPE_INTERVAL
           value: "120"
         - name: BACKFILL_REQUEST_DELAY
-          value: "0.2"
+          value: "0"
+        - name: FETCH_CONCURRENCY
+          value: "5"
         - name: OVERLAP_SECONDS
           value: "60"
         - name: INGEST_LAG_SECONDS
