@@ -72,7 +72,7 @@ In a single pod, it can collect:
 | :--- | :--- | :--- |
 | `CDN_ENABLED` | Enable/disable CDN raw-log collection (`on`/`off`). | `on` |
 | `INFLUXDB_BUCKET` | Target InfluxDB bucket for CDN raw logs. | `perfops-cdn` |
-| `CDN_FILTER` | Comma-separated CDN provider names (e.g. `"F5 CDN"`). Fails closed if unresolved. | `""` (all) |
+| `CDN_FILTER` | Comma-separated CDN provider names (e.g. `"Cloudflare CDN,Akamai CDN"`). Fails closed if unresolved. | `""` (all) |
 | `CHECKPOINT_FILE` | CDN progress checkpoint path. | `/data/checkpoint.json` |
 | `PAGE_LIMIT` / `CDN_PAGE_LIMIT` | Logs per page (clamped to PerfOps API max `200`). | `200` |
 | `MAX_PAGES_PER_WINDOW` | Max pages per window before adaptive splitting. | `100` |
@@ -87,8 +87,8 @@ In a single pod, it can collect:
 | `DNS_ENABLED` | Enable/disable DNS raw-log collection (`on`/`off`). | `off` (`on` in k8s template) |
 | `DNS_INFLUXDB_BUCKET` | Target InfluxDB bucket for DNS raw logs. | `perfops-dns` |
 | `DNS_MEASUREMENT` | InfluxDB measurement name for DNS raw logs. | `perfops_dns_logs` |
-| `DNS_TYPE` | PerfOps DNS dataset type: `provider` (authoritative DNS, e.g. F5 DNS) or `resolver`. | `provider` |
-| `DNS_FILTER` | Comma-separated DNS provider names (e.g. `"F5 DNS"`). Fails closed if unresolved. Leave empty for all providers (Phase 2). | `""` (all) |
+| `DNS_TYPE` | PerfOps DNS dataset type: `provider` (authoritative DNS, e.g. Cloudflare DNS) or `resolver`. | `provider` |
+| `DNS_FILTER` | Comma-separated DNS provider names (e.g. `"Cloudflare DNS"`). Fails closed if unresolved. Leave empty for all providers. | `""` (all) |
 | `DNS_CHECKPOINT_FILE` | DNS progress checkpoint path. | `/data/dns_checkpoint.json` |
 | `DNS_PAGE_LIMIT` | Logs per page (clamped to PerfOps API max `200`). | `200` |
 | `DNS_MAX_PAGES_PER_WINDOW` | Max pages per window before adaptive splitting. | `100` |
@@ -96,11 +96,19 @@ In a single pod, it can collect:
 | `DNS_MAX_BACKFILL_HOURS` | Max gap to backfill (PerfOps DNS retention is 7 days = 168h). | `168` |
 | `DNS_INITIAL_BACKFILL_HOURS` | Initial backfill window when no DNS checkpoint exists. | `0` |
 
+### CDN Comparison Collector Configuration (Optional)
+
+| Environment Variable | Description | Default |
+| :--- | :--- | :--- |
+| `COMPARE` | Enable/disable hourly per-CDN comparison aggregates (`on`/`off`). | `off` |
+| `COMPARE_CDNS` | Comma-separated CDN provider names included in hourly comparisons. | `Cloudflare CDN,Akamai CDN,Fastly CDN,AWS CloudFront CDN,Google Cloud CDN` |
+| `COMPARE_ANCHOR` | Anchor CDN used to scope country x ASN rows (must also appear in `COMPARE_CDNS`). | `Cloudflare CDN` |
+
 ## CLI Diagnostic & One-Shot Modes
 
 ```bash
 # 1. Inspect live DNS providers & parse sample raw-log rows (no InfluxDB writes)
-PERFOPS_API_KEY="..." DNS_FILTER="F5 DNS" python3 exporter/perfops_exporter.py --inspect-dns
+PERFOPS_API_KEY="..." DNS_FILTER="Cloudflare DNS" python3 exporter/perfops_exporter.py --inspect-dns
 
 # 2. One-shot idempotent refetch for DNS (or cdn / both) without touching checkpoints
 python3 exporter/perfops_exporter.py --target dns \
@@ -129,11 +137,11 @@ python3 -m unittest discover -s exporter/tests -v
    export PERFOPS_API_KEY="your_perfops_api_key_here"
    export INFLUXDB_TOKEN="your_influxdb_token_here"
    export INFLUXDB_URL="http://localhost:8086"
-   export INFLUXDB_ORG="F5"
+   export INFLUXDB_ORG="perfops"
    export CDN_ENABLED="on"
-   export CDN_FILTER="F5 CDN"
+   export CDN_FILTER="Cloudflare CDN"
    export DNS_ENABLED="on"
-   export DNS_FILTER="F5 DNS"
+   export DNS_FILTER="Cloudflare DNS"
    python3 perfops_exporter.py
    ```
 
@@ -146,9 +154,9 @@ docker run -d \
   -e PERFOPS_API_KEY="your_api_key_here" \
   -e INFLUXDB_TOKEN="your_influxdb_token_here" \
   -e INFLUXDB_URL="http://your-influx-server:8086" \
-  -e INFLUXDB_ORG="F5" \
-  -e CDN_ENABLED="on" -e CDN_FILTER="F5 CDN" \
-  -e DNS_ENABLED="on" -e DNS_FILTER="F5 DNS" \
+  -e INFLUXDB_ORG="perfops" \
+  -e CDN_ENABLED="on" -e CDN_FILTER="Cloudflare CDN" \
+  -e DNS_ENABLED="on" -e DNS_FILTER="Cloudflare DNS" \
   perfops-exporter:latest
 ```
 
@@ -160,7 +168,7 @@ docker run -d \
      --from-literal=PERFOPS_API_KEY='your_api_key_here' \
      --from-literal=INFLUXDB_TOKEN='your_influxdb_token_here'
    ```
-2. **Ensure the `perfops-dns` bucket exists** in InfluxDB (see `f5xc-perfops/dns/setup-dns-buckets.sh`) and that `INFLUXDB_TOKEN` has Write permission on both `perfops-cdn` and `perfops-dns`.
+2. **Ensure the `perfops-dns` bucket exists** in InfluxDB and that `INFLUXDB_TOKEN` has Write permission on both `perfops-cdn` and `perfops-dns`.
 3. **Apply [perfops-exporter-deployment.yaml](perfops-exporter-deployment.yaml):**
    ```bash
    kubectl apply -f perfops-exporter-deployment.yaml

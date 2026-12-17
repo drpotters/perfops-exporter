@@ -107,10 +107,10 @@ DNS_COLUMNS = [
 ]
 
 SAMPLE_PROVIDER_RAW = (
-    "Server: ns1.f5clouddns.com, Host:f5.com, Type: A\n"
-    "216 bytes from ns1.f5clouddns.com: seq=0    time=5.908 ms  rtt=5.833 ms  protocol=udp  status=NOERROR\n"
-    "216 bytes from ns1.f5clouddns.com: seq=1    time=4.913 ms  rtt=4.797 ms  protocol=udp  status=NOERROR\n"
-    "--- ns1.f5clouddns.com dnsping statistics ---\n"
+    "Server: ns1.example-dns.test, Host:example.com, Type: A\n"
+    "216 bytes from ns1.example-dns.test: seq=0    time=5.908 ms  rtt=5.833 ms  protocol=udp  status=NOERROR\n"
+    "216 bytes from ns1.example-dns.test: seq=1    time=4.913 ms  rtt=4.797 ms  protocol=udp  status=NOERROR\n"
+    "--- ns1.example-dns.test dnsping statistics ---\n"
     "2 requests transmitted, 2 responses received, 0% lost, time 149.346ms\n"
     "rtt min/avg/max = 4.797/5.315/5.833\n"
 )
@@ -127,17 +127,17 @@ SAMPLE_RESOLVER_RAW = (
 )
 
 SAMPLE_TIMEOUT_RAW = (
-    "Server: ns1.f5clouddns.com, Host: f5.com, Type: A\n"
-    "--- ns1.f5clouddns.com dnsping statistics ---\n"
+    "Server: ns1.example-dns.test, Host: example.com, Type: A\n"
+    "--- ns1.example-dns.test dnsping statistics ---\n"
     "4 requests transmitted, 0 responses received, 100% lost, time 4000.0ms\n"
 )
 
 
-def make_dns_row(ts_ms=1796389155000, node="12", resp=6, status=1, server="201",
-                 server_name="F5 DNS", state_id="5", city="Santa Clara",
+def make_dns_row(ts_ms=1796389155000, node="12", resp=6, status=1, server="101",
+                 server_name="Example DNS", state_id="5", city="Santa Clara",
                  raw=SAMPLE_PROVIDER_RAW, protocol=None, qtype=None, ip_ver=None, dnssec=None):
     return [
-        ts_ms, "North America", "United States", "ns1.f5clouddns.com", node,
+        ts_ms, "North America", "United States", "ns1.example-dns.test", node,
         raw, resp, server, state_id, status, "69.87.216.xxx", city,
         {"number": 6364, "name": "Atlantic.net, Inc."}, "Atlantic.net",
         server_name, dnssec, protocol, qtype, ip_ver,
@@ -191,13 +191,13 @@ class TestDnspingParserAndPoints(unittest.TestCase):
             bucket="perfops-dns",
             measurement="perfops_dns_logs",
             checkpoint_file=os.path.join(tempfile.gettempdir(), "test_dns_chk.json"),
-            provider_filter="F5 DNS",
+            provider_filter="Example DNS",
             point_builder=pe.build_dns_point,
             page_limit=200,
             extra_params={"type": "provider"},
         )
-        self.dns_col.provider_map = {"201": "F5 DNS"}
-        self.dns_col.filter_ids = ["201"]
+        self.dns_col.provider_map = {"101": "Example DNS"}
+        self.dns_col.filter_ids = ["101"]
 
     def test_parse_dnsping_provider_and_resolver_formats(self):
         p = pe.parse_dnsping_raw(SAMPLE_PROVIDER_RAW)
@@ -228,14 +228,14 @@ class TestDnspingParserAndPoints(unittest.TestCase):
 
         self.assertIsNotNone(pt)
         self.assertEqual(pt._name, "perfops_dns_logs")
-        self.assertEqual(pt._tags["provider_name"], "F5 DNS")
+        self.assertEqual(pt._tags["provider_name"], "Example DNS")
         self.assertEqual(pt._tags["continent"], "North America")
         self.assertEqual(pt._tags["country"], "United States")
         self.assertEqual(pt._tags["city"], "Santa Clara")
         self.assertEqual(pt._tags["state"], "California")
         self.assertEqual(pt._tags["asn"], "6364")
         self.assertEqual(pt._tags["isp"], "Atlantic.net")
-        self.assertEqual(pt._tags["name_server"], "ns1.f5clouddns.com")
+        self.assertEqual(pt._tags["name_server"], "ns1.example-dns.test")
         self.assertEqual(pt._tags["status"], "up")
         self.assertEqual(pt._tags["rcode"], "NOERROR")
         self.assertEqual(pt._tags["protocol"], "udp")
@@ -285,15 +285,15 @@ class TestPaginationSplittingAndRetries(unittest.TestCase):
             bucket="perfops-dns",
             measurement="perfops_dns_logs",
             checkpoint_file=os.path.join(self.tmpdir.name, "dns_chk.json"),
-            provider_filter="F5 DNS",
+            provider_filter="Example DNS",
             point_builder=pe.build_dns_point,
             page_limit=200,
             max_pages_per_window=10,
             chunk_minutes=5,
             extra_params={"type": "provider"},
         )
-        self.dns_col.provider_map = {"201": "F5 DNS"}
-        self.dns_col.filter_ids = ["201"]
+        self.dns_col.provider_map = {"101": "Example DNS"}
+        self.dns_col.filter_ids = ["101"]
         pe.dns_state_map = {"5": "California"}
 
     def tearDown(self):
@@ -331,11 +331,11 @@ class TestPaginationSplittingAndRetries(unittest.TestCase):
 
         self.assertEqual(status, pe.FETCH_OK)
         self.assertEqual(mock_get.call_count, 3)
-        # Verify type=provider and pagelimit=200 and providers=201 were sent
+        # Verify type=provider and pagelimit=200 and providers=101 were sent
         first_params = mock_get.call_args_list[0].kwargs["params"]
         self.assertEqual(first_params["type"], "provider")
         self.assertEqual(first_params["pagelimit"], 200)
-        self.assertEqual(first_params["providers"], "201")
+        self.assertEqual(first_params["providers"], "101")
         # Verify all 475 points were written to perfops-dns
         total_written = sum(len(call.kwargs["record"]) for call in write_api.write.call_args_list)
         self.assertEqual(total_written, 475)
@@ -418,10 +418,10 @@ class TestPaginationSplittingAndRetries(unittest.TestCase):
             bucket="perfops-cdn",
             measurement="perfops_cdn_logs",
             checkpoint_file=os.path.join(self.tmpdir.name, "cdn_chk.json"),
-            provider_filter="F5 CDN",
+            provider_filter="Example CDN",
             point_builder=pe.build_cdn_point,
         )
-        cdn_col.provider_map = {"99": "F5 CDN"}
+        cdn_col.provider_map = {"99": "Example CDN"}
         cols = ["timestamp", "cdnid", "continent", "country", "city", "platform",
                 "httpVersion", "cache", "statusCode", "failureReason", "ttfb",
                 "dnsLookupTimeMs", "tcpTimeMs", "sslTimeMs", "transferTime", "ms",
@@ -433,7 +433,7 @@ class TestPaginationSplittingAndRetries(unittest.TestCase):
         with mock.patch.object(pe, "NETWORK_TAGS", "on"):
             pt = pe.build_cdn_point(cdn_col, row, col_idx, fallback_ns=0)
         self.assertEqual(pt._name, "perfops_cdn_logs")
-        self.assertEqual(pt._tags["provider_name"], "F5 CDN")
+        self.assertEqual(pt._tags["provider_name"], "Example CDN")
         self.assertEqual(pt._tags["cache_status"], "hit")
         self.assertEqual(pt._tags["asn"], "7922")
         self.assertEqual(pt._fields["ttfb_ms"], 32.5)
@@ -458,7 +458,7 @@ class TestPaginationSplittingAndRetries(unittest.TestCase):
             provider_filter="NonExistent DNS",
             point_builder=pe.build_dns_point,
         )
-        prov_resp = FakeResponse(200, [{"id": 201, "name": "F5 DNS"}])
+        prov_resp = FakeResponse(200, [{"id": 101, "name": "Example DNS"}])
         with mock.patch.object(pe.HTTP_SESSION, "get", return_value=prov_resp):
             col.load_providers()
         self.assertFalse(col.filter_ready())

@@ -200,14 +200,14 @@ PUBLIC_RESOLVER_ASNS = {
 #                              mean_ms + tcp_ms = mean time per request incl. setup (no DNS)
 #                              tls / (tcp - tls) = TLS round trips per TCP round trip.
 #          ttfb_ms, uptime     (country / global rows only)
-# Verified 2026-11-11 against raw logs (F5, AS7922, one hour): API median 27 = median(ms) 27,
+# Verified 2026-11-11 against raw logs (anchor CDN, AS7922, one hour): API median 27 = median(ms) 27,
 # mean 37.0 ~ 37.7, ttfb 35.5 ~ 35.6, tcptime 31.2 ~ sum(tcp)/all requests 33.4.
 # Three levels per hour: country x ASN (per CDN, limited to the anchor CDN's country x ASN
 # pairs), country (all CDNs, one call) and global (one call). ~8 API calls per hour.
 COMPARE = os.environ.get("COMPARE", "off").strip().lower() == "on"
 COMPARE_CDNS = os.environ.get("COMPARE_CDNS",
-    "F5 CDN,Akamai CDN,Cloudflare CDN,Fastly CDN,AWS CloudFront CDN,Google Cloud CDN").strip()
-COMPARE_ANCHOR = os.environ.get("COMPARE_ANCHOR", "F5 CDN").strip()
+    "Cloudflare CDN,Akamai CDN,Fastly CDN,AWS CloudFront CDN,Google Cloud CDN").strip()
+COMPARE_ANCHOR = os.environ.get("COMPARE_ANCHOR", "Cloudflare CDN").strip()
 # ASN-level rows only for these countries (names or ISO codes, comma-separated; empty = all)
 COMPARE_COUNTRIES = os.environ.get("COMPARE_COUNTRIES", "").strip()
 COMPARE_BUCKET = os.environ.get("COMPARE_BUCKET", "perfops-cdn-1h")
@@ -219,14 +219,14 @@ COMPARE_MAX_HOURS_PER_CYCLE = int(os.environ.get("COMPARE_MAX_HOURS_PER_CYCLE", 
 COMPARE_BACKFILL_PAUSE = int(os.environ.get("COMPARE_BACKFILL_PAUSE", "60"))
 COMPARE_CHECKPOINT_FILE = os.environ.get("COMPARE_CHECKPOINT_FILE", "/data/compare_checkpoint.json")
 # 2026-11-12: write to a new measurement, and keep country x ASN rows only for networks with at
-# least COMPARE_MIN_TESTS F5 tests in that hour (0 = keep all, the old behaviour). The all-countries
-# backfill wrote ~710k series to perfops_cdn_compare, mostly networks with 0-2 F5 tests, which made
+# least COMPARE_MIN_TESTS anchor-CDN tests in that hour (0 = keep all, the old behaviour). The all-countries
+# backfill wrote ~710k series to perfops_cdn_compare, mostly networks with 0-2 anchor tests, which made
 # 7-day panels time out. Test counts come from perfops_cdn_net (downsample-10m-net task) in
 # COMPARE_COUNT_BUCKET, so the exporter's token needs READ access to that bucket.
 COMPARE_MEASUREMENT = os.environ.get("COMPARE_MEASUREMENT", "perfops_cdn_cmp")
 COMPARE_MIN_TESTS = float(os.environ.get("COMPARE_MIN_TESTS", "5"))
 COMPARE_COUNT_BUCKET = os.environ.get("COMPARE_COUNT_BUCKET", "perfops-cdn-10m")
-# If the count query finds NO F5 networks for an hour younger than this, retry later (the net task
+# If the count query finds NO anchor-CDN networks for an hour younger than this, retry later (the net task
 # may not have run yet). Older hours are written without ASN rows, with a warning.
 COMPARE_COUNT_WAIT_HOURS = int(os.environ.get("COMPARE_COUNT_WAIT_HOURS", "3"))
 DATA_URL = "https://api.perfops.net/analytics/cdn/data"
@@ -1294,10 +1294,9 @@ class RawLogCollector:
     def inspect_live(self, sample_rows=5, lookback_minutes=10):
         """Diagnostic helper: fetch provider list + 1 small raw-logs page without writing to InfluxDB."""
         self.load_providers()
-        f5_matches = [(pid, name) for pid, name in sorted(self.provider_map.items(), key=lambda x: x[1].lower())
-                      if "f5" in name.lower()]
+        sample_providers = sorted(self.provider_map.items(), key=lambda x: x[1].lower())[:10]
         print(f"{self.tag} Total providers: {len(self.provider_map)}")
-        print(f"{self.tag} F5 matches: {f5_matches or '(none)'}")
+        print(f"{self.tag} Sample providers: {sample_providers or '(none)'}")
         if self.provider_filter:
             print(f"{self.tag} Active filter '{self.provider_filter}' -> IDs: {self.filter_ids}")
 
@@ -1471,7 +1470,7 @@ influx_client = None             # set in main; used for the test-count query
 
 
 def anchor_tests(hour_start):
-    """F5 tests per (country name, asn) in [hour_start, +1h) from perfops_cdn_net.
+    """Anchor CDN tests per (country name, asn) in [hour_start, +1h) from perfops_cdn_net.
     Returns (dict, by_asn dict) or None if the query failed."""
     t0 = hour_start.strftime('%Y-%m-%dT%H:%M:%SZ')
     t1 = (hour_start + timedelta(hours=1)).strftime('%Y-%m-%dT%H:%M:%SZ')
@@ -1506,7 +1505,7 @@ _warned_countries = set()
 
 
 def keep_asn_row(country_name, asn, counts, by_asn, net_countries):
-    """True if F5 had >= COMPARE_MIN_TESTS tests on this country x ASN in the hour. If PerfOps'
+    """True if the anchor CDN had >= COMPARE_MIN_TESTS tests on this country x ASN in the hour. If PerfOps'
     country name doesn't appear in our raw data at all (spelling differs), match on the ASN alone."""
     if not net_countries:
         return False
@@ -1531,7 +1530,7 @@ def compare_hour(write_api, hour_start):
         print(f"[compare] anchor CDN '{COMPARE_ANCHOR}' not resolved; skipping")
         return False
 
-    # F5 test counts per network for this hour (skipped when COMPARE_MIN_TESTS = 0)
+    # Anchor CDN test counts per network for this hour (skipped when COMPARE_MIN_TESTS = 0)
     counts = by_asn = None
     if COMPARE_MIN_TESTS > 0:
         res = anchor_tests(hour_start)
@@ -1541,10 +1540,10 @@ def compare_hour(write_api, hour_start):
         if not counts:
             age_h = (datetime.now(timezone.utc) - hour_start).total_seconds() / 3600
             if age_h < COMPARE_COUNT_WAIT_HOURS:
-                print(f"[compare] {hour_start:%Y-%m-%d %H:00}: no F5 test counts yet in "
+                print(f"[compare] {hour_start:%Y-%m-%d %H:00}: no {COMPARE_ANCHOR} test counts yet in "
                       f"'{COMPARE_COUNT_BUCKET}'; will retry")
                 return False
-            print(f"[compare] WARNING {hour_start:%Y-%m-%d %H:00}: no F5 test counts in "
+            print(f"[compare] WARNING {hour_start:%Y-%m-%d %H:00}: no {COMPARE_ANCHOR} test counts in "
                   f"'{COMPARE_COUNT_BUCKET}' (net task not running?); writing country/global rows only")
     net_countries = {c for c, _ in counts} if counts else set()
 
@@ -1591,7 +1590,7 @@ def compare_hour(write_api, hour_start):
             return False
     n_asn = sum(1 for k in rows if k[2] != "_all")
     print(f"[compare] {hour_start:%Y-%m-%d %H:00} UTC: {len(points)} points "
-          f"({n_asn} country x ASN, {len(ids)} CDNs, min {COMPARE_MIN_TESTS:g} F5 tests) -> {COMPARE_MEASUREMENT}")
+          f"({n_asn} country x ASN, {len(ids)} CDNs, min {COMPARE_MIN_TESTS:g} anchor tests) -> {COMPARE_MEASUREMENT}")
     return True
 
 
@@ -1776,7 +1775,7 @@ def main():
           f"FETCH_CONCURRENCY={FETCH_CONCURRENCY} | "
           f"MAX_CHUNKS_PER_CYCLE={max_chunks or 'unlimited'} | "
           f"COMPARE={'on' if COMPARE else 'off'}"
-          + (f" -> {COMPARE_MEASUREMENT}, min {COMPARE_MIN_TESTS:g} F5 tests/network-hour" if COMPARE else ""))
+          + (f" -> {COMPARE_MEASUREMENT}, min {COMPARE_MIN_TESTS:g} anchor tests/network-hour" if COMPARE else ""))
 
     try:
         while True:

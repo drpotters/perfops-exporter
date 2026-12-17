@@ -58,7 +58,7 @@ spec:  # Ensures one replica of the pod is always running (ReadWriteOnce PVC).
         - name: INFLUXDB_URL
           value: "http://influxdb.monitoring.svc.cluster.local:8086"
         - name: INFLUXDB_ORG
-          value: "F5"
+          value: "perfops"
         - name: INFLUX_BATCH_SIZE
           value: "5000"
         - name: INFLUX_TIMEOUT_MS
@@ -100,9 +100,10 @@ spec:  # Ensures one replica of the pod is always running (ReadWriteOnce PVC).
           value: "200"
         - name: MAX_PAGES_PER_WINDOW
           value: "100"
-        # Filter raw logs to specific CDN providers by name (comma-separated, e.g. "F5 CDN").
+        # Filter raw logs to specific CDN providers by name (comma-separated, e.g. "Cloudflare CDN,Akamai CDN").
+        # Leave empty ("") to pull all CDN providers.
         - name: CDN_FILTER
-          value: "F5 CDN"
+          value: ""
 
         # --- DNS Raw Logs Collector ---
         - name: DNS_ENABLED
@@ -111,7 +112,7 @@ spec:  # Ensures one replica of the pod is always running (ReadWriteOnce PVC).
           value: "perfops-dns"
         - name: DNS_MEASUREMENT
           value: "perfops_dns_logs"
-        # "provider" = authoritative DNS providers (e.g. F5 DNS); "resolver" = public resolvers
+        # "provider" = authoritative DNS providers (e.g. Cloudflare DNS); "resolver" = public resolvers
         - name: DNS_TYPE
           value: "provider"
         - name: DNS_CHECKPOINT_FILE
@@ -128,9 +129,21 @@ spec:  # Ensures one replica of the pod is always running (ReadWriteOnce PVC).
           value: "200"
         - name: DNS_MAX_PAGES_PER_WINDOW
           value: "100"
-        # Phase 1: strictly F5 DNS (provider ID 201). Phase 2: set empty ("") to pull all DNS providers.
+        # Filter raw logs to specific DNS providers by name (comma-separated, e.g. "Cloudflare DNS").
+        # Leave empty ("") to pull all DNS providers.
         - name: DNS_FILTER
-          value: "F5 DNS"
+          value: ""
+
+        # --- CDN Comparison Collector (optional) ---
+        # Set COMPARE="on" to collect hourly per-CDN aggregates alongside raw logs.
+        - name: COMPARE
+          value: "off"
+        # Comma-separated CDN providers to include in hourly comparison aggregates.
+        - name: COMPARE_CDNS
+          value: "Cloudflare CDN,Akamai CDN,Fastly CDN,AWS CloudFront CDN,Google Cloud CDN"
+        # Anchor CDN used to scope country x ASN rows (must also appear in COMPARE_CDNS).
+        - name: COMPARE_ANCHOR
+          value: "Cloudflare CDN"
 
         # --- Shared Geocoding Cache ---
         - name: GEO_CACHE_FILE
